@@ -1,6 +1,6 @@
 {
-  "version": "1.5.0",
+  "version": "1.5.1",
   "url": "https://github.com/strdr1/IAMVPN/releases/latest/download/IAMVPN-Setup.exe",
   "url_mac": "https://github.com/strdr1/IAMVPN/releases/latest/download/IAMVPN-mac.dmg",
-  "notes": "v1.5.0: ключи rawtun=1 (обход блокировки сервера по IP) теперь работают и на macOS, не только на Windows. Плюс xhttp и фиксы 1.4.x."
+  "notes": "v1.5.1: macOS — исправлен запуск VPN («sing-box не запустился»): приложение больше не путается со старым помощником после перезагрузки."
 }
