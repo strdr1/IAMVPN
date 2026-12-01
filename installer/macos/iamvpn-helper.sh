@@ -45,6 +45,10 @@ stop_rt() {
 }
 
 while kill -0 "$APPPID" 2>/dev/null; do
+    # Heartbeat: the app trusts helper.pid only while this file is fresh (a stale
+    # helper.pid after a reboot/crash can point at an unrelated root process).
+    touch "$DIR/helper.alive"
+    chmod 666 "$DIR/helper.alive" 2>/dev/null
     # sing-box exited on its own (bad config, crash): drop the run flag so
     # the app sees it stopped instead of us restarting it in a loop.
     if [ -n "$SBPID" ] && ! kill -0 "$SBPID" 2>/dev/null; then
@@ -96,4 +100,4 @@ done
 
 stop_sb
 stop_rt
-rm -f "$DIR/helper.pid" "$DIR/sb.run" "$DIR/sb.restart" "$DIR/rt.run" "$DIR/rt.restart"
+rm -f "$DIR/helper.pid" "$DIR/helper.alive" "$DIR/sb.run" "$DIR/sb.restart" "$DIR/rt.run" "$DIR/rt.restart"

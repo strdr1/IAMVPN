@@ -18,6 +18,7 @@
 #include <QFile>
 #include <QDir>
 #include <QFileInfo>
+#include <QDateTime>
 #include <QUrl>
 #include <QUrlQuery>
 #include <QJsonDocument>
@@ -1511,7 +1512,14 @@ QString shQuote(QString s)
 
 bool VlessController::macHelperAlive() const
 {
-    return pidFileAlive(dataDir() + QStringLiteral("/helper.pid"));
+    // helper.pid alone lies after a reboot or crash: the pid may now belong to some
+    // unrelated root process (kill() gives EPERM = "alive"), so the app would wait for
+    // a helper that does not exist and sing-box never starts. Also require the
+    // helper's heartbeat file to be fresh.
+    if (!pidFileAlive(dataDir() + QStringLiteral("/helper.pid")))
+        return false;
+    const QFileInfo hb(dataDir() + QStringLiteral("/helper.alive"));
+    return hb.exists() && hb.lastModified().secsTo(QDateTime::currentDateTime()) < 5;
 }
 
 void VlessController::startEngine(std::function<void(bool, const QString &)> ready)
