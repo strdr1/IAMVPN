@@ -115,6 +115,8 @@ jobs:
 
       - name: Build app
         run: |
+          # Bundled geo rule-sets (no download at sing-box start; GitHub raw is flaky from RU).
+          mkdir -p engine-mac && cp -R engine/rules engine-mac/
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \

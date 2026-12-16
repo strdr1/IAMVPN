@@ -1203,17 +1203,27 @@ QString VlessController::buildConfig(const QList<Server> &list) const
     }
     route["rules"] = rules;
 
-    // Гео-наборы РФ.
-    QJsonArray ruleSet;
-    ruleSet.append(QJsonObject{
-        {"type","remote"},{"tag","geoip-ru"},{"format","binary"},
-        {"url","https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/country/geoip-ru.srs"},
-        {"download_detour","direct"}});
-    ruleSet.append(QJsonObject{
-        {"type","remote"},{"tag","geosite-ru"},{"format","binary"},
-        {"url","https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/country/geosite-ru.srs"},
-        {"download_detour","direct"}});
-    route["rule_set"] = ruleSet;
+    // Гео-наборы РФ — только когда они используются. Берём из комплекта приложения
+    // (engine/rules/*.srs): скачивание с raw.githubusercontent.com при старте у части
+    // провайдеров в РФ не проходит (DNS/блок), и тогда sing-box не стартует вовсе.
+    // Нет файла — качаем, но через сам VPN, а не напрямую.
+    if (m_routeRuDirect) {
+        QJsonArray ruleSet;
+        for (const char *name : {"geoip-ru", "geosite-ru"}) {
+            const QString tag = QString::fromLatin1(name);
+            const QString local = engineDir() + QStringLiteral("/rules/") + tag + QStringLiteral(".srs");
+            if (QFileInfo::exists(local)) {
+                ruleSet.append(QJsonObject{{"type","local"},{"tag",tag},{"format","binary"},
+                                           {"path",QDir::toNativeSeparators(local)}});
+            } else {
+                ruleSet.append(QJsonObject{{"type","remote"},{"tag",tag},{"format","binary"},
+                    {"url",QStringLiteral("https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/country/")
+                           + tag + QStringLiteral(".srs")},
+                    {"download_detour","proxy"}});
+            }
+        }
+        route["rule_set"] = ruleSet;
+    }
     route["final"] = "proxy";
     route["auto_detect_interface"] = true;
     // Резолвер по умолчанию для исходящих соединений (убирает warn 1.12).
