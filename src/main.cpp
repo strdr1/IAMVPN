@@ -9,6 +9,9 @@
 // ─────────────────────────────────────────────────────────────────────────
 
 #include <QApplication>
+#include <QLockFile>
+#include <QDir>
+#include <QMessageBox>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QFontDatabase>
@@ -35,8 +38,18 @@ int main(int argc, char *argv[])
     QApplication app(argc, argv);
 
     QApplication::setApplicationName(QStringLiteral("IAMVPN"));
-    QApplication::setApplicationVersion(QStringLiteral("1.5.2"));
+    QApplication::setApplicationVersion(QStringLiteral("1.5.3"));
     QApplication::setOrganizationName(QStringLiteral("IAMVPN"));
+    // Одна копия на пользователя: вторая подняла бы свой sing-box поверх первого,
+    // и TUN-адаптер упал бы с "The object already exists".
+    static QLockFile instanceLock(QDir::temp().filePath(QStringLiteral("iamvpn-instance.lock")));
+    instanceLock.setStaleLockTime(0);
+    if (!instanceLock.tryLock(200)) {
+        QMessageBox::information(nullptr, QStringLiteral("IAMVPN"),
+            QStringLiteral("IAMVPN уже запущен — откройте его через значок в трее."));
+        return 0;
+    }
+
     // Не выходим при закрытии окна — приложение живёт в трее.
     QApplication::setQuitOnLastWindowClosed(false);
 

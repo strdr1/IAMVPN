@@ -5,6 +5,7 @@
 
 #ifdef Q_OS_WIN
 #  include <windows.h>  // CREATE_NO_WINDOW для скрытия консоли sing-box
+#  include <tlhelp32.h> // поиск осиротевшего sing-box по пути
 #endif
 #ifdef Q_OS_MACOS
 #  include <signal.h>   // kill(pid, 0) — жив ли root-процесс
@@ -1113,7 +1114,9 @@ QString VlessController::buildConfig(const QList<Server> &list) const
 #ifdef Q_OS_WIN
     tun["interface_name"] = "iamvpn0";   // на macOS имя только utunN — sing-box выберет сам
 #endif
-    tun["address"] = QJsonArray{ "172.19.0.1/30" };
+    // Своя подсеть: 172.19.0.1/30 — адрес по умолчанию у Hiddify и других клиентов на
+    // sing-box. Если на компьютере висит их туннель, наш падал с "The object already exists".
+    tun["address"] = QJsonArray{ "172.29.73.1/30" };
     tun["mtu"] = 9000;
     tun["auto_route"] = true;
     tun["strict_route"] = false;   // не воюем жёстко за маршрут
@@ -1333,6 +1336,34 @@ void VlessController::connectVpn()
 
 // ── Движок sing-box: запуск/остановка по платформам ─────────────────────
 #ifdef Q_OS_WIN
+// Завершить процессы с exe по пути exePath, кроме нашего текущего m_proc.
+static void killOrphanEngine(const QString &exePath)
+{
+    const QString want = QDir::toNativeSeparators(QFileInfo(exePath).absoluteFilePath()).toLower();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+        if (_wcsicmp(pe.szExeFile, L"sing-box.exe") != 0)
+            continue;
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                               FALSE, pe.th32ProcessID);
+        if (!h)
+            continue;
+        wchar_t buf[MAX_PATH * 2];
+        DWORD len = MAX_PATH * 2;
+        if (QueryFullProcessImageNameW(h, 0, buf, &len)
+            && QString::fromWCharArray(buf, int(len)).toLower() == want) {
+            TerminateProcess(h, 1);
+            WaitForSingleObject(h, 3000);
+        }
+        CloseHandle(h);
+    }
+    CloseHandle(snap);
+}
+
 void VlessController::startEngine(std::function<void(bool, const QString &)> ready)
 {
     // sing-box в TUN-режиме требует администратора. Приложение уже от админа.
@@ -1343,6 +1374,11 @@ void VlessController::startEngine(std::function<void(bool, const QString &)> rea
     const QString workDir = dataDir();
     const QString logPath = workDir + QStringLiteral("/sing-box.log");
     const QString errLog  = workDir + QStringLiteral("/sing-box.err");
+
+    // Осиротевший sing-box этой же установки (прошлая сессия упала, обновление поверх
+    // работающей программы, вторая копия приложения) держит TUN-адаптер, и новый
+    // запуск падает. Добиваем только процессы с ровно нашим путём к sing-box.exe.
+    killOrphanEngine(sb);
 
     // Запускаем напрямую через QProcess — он сам корректно квотит аргументы
     // с пробелами (а в "Program Files\..." пробелы есть).
@@ -1441,7 +1477,8 @@ void VlessController::startRawtun(const Server &s)
                 continue;
             const QString ip = a.toString();
             if (ip.startsWith(QStringLiteral("169.254.")) ||       // link-local
-                ip.startsWith(QStringLiteral("172.19.")) ||        // наш TUN
+                ip.startsWith(QStringLiteral("172.19.")) ||        // TUN Hiddify / старый наш
+                ip.startsWith(QStringLiteral("172.29.73.")) ||     // наш TUN
                 ip.startsWith(QStringLiteral("172.20.")))          // TUN R6 Tunnel
                 continue;
             bindIp = ip;
