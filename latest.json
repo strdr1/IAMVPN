@@ -1,6 +1,6 @@
 {
-  "version": "1.5.1",
+  "version": "1.5.2",
   "url": "https://github.com/strdr1/IAMVPN/releases/latest/download/IAMVPN-Setup.exe",
   "url_mac": "https://github.com/strdr1/IAMVPN/releases/latest/download/IAMVPN-mac.dmg",
-  "notes": "v1.5.1: macOS — исправлен запуск VPN («sing-box не запустился»): приложение больше не путается со старым помощником после перезагрузки."
+  "notes": "v1.5.2: VPN больше не падает при старте, если у провайдера не открывается GitHub: гео-списки для «Российский трафик напрямую» теперь встроены в приложение."
 }
