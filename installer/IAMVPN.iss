@@ -4,7 +4,7 @@
 ; ─────────────────────────────────────────────────────────────────────────
 
 #define AppName "IAMVPN"
-#define AppVersion "1.6.0"
+#define AppVersion "1.6.1"
 #define AppPublisher "IAMVPN"
 #define AppExe "IAMVPN.exe"
 
@@ -80,3 +80,19 @@ Filename: "{app}\{#AppExe}"; Flags: shellexec nowait; Check: WizardSilent
 [UninstallDelete]
 ; Чистим за собой движок/кэш при удалении
 Type: filesandordirs; Name: "{app}\engine"
+
+[Code]
+// Перед копированием файлов гасим всё, что запущено из папки установки: IAMVPN.exe,
+// sing-box.exe, rawtun.exe, winws.exe. Restart Manager (CloseApplications) не умеет
+// закрывать скрытые консольные движки, и тогда установщик не мог заменить занятый
+// sing-box.exe — после обновления оставался старый движок («unknown transport type:
+// xhttp», качались гео-списки). Трогаем только процессы с путём внутри {app}.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  RC: Integer;
+begin
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -ExecutionPolicy Bypass -Command "Get-Process IAMVPN,sing-box,rawtun,winws -ErrorAction SilentlyContinue | Where-Object { $_.Path -like ''' + ExpandConstant('{app}') + '\*'' } | Stop-Process -Force; Start-Sleep -Milliseconds 800"',
+    '', SW_HIDE, ewWaitUntilTerminated, RC);
+  Result := '';
+end;
