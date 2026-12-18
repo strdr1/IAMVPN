@@ -495,11 +495,11 @@ Window {
                                         readonly property var ms: Vpn.pings[modelData.host + ":" + modelData.port]
                                         visible: ms !== undefined && ms !== -1
                                         Layout.alignment: Qt.AlignVCenter
-                                        text: ms === -3 ? "…" : (ms === -2 ? "—" : (ms === -4 ? "udp" : ms + " мс"))
+                                        text: ms === -3 ? "…" : (ms === -2 ? "—" : (ms === -4 ? "?" : ms + " мс"))
                                         color: ms === -3 || ms === -4 ? win.textLo
                                              : ms === -2 ? "#E8643C"
-                                             : ms < 150 ? win.accent
-                                             : ms < 400 ? "#E8C33C" : "#E8643C"
+                                             : ms < 500 ? win.accent
+                                             : ms < 1200 ? "#E8C33C" : "#E8643C"
                                         font.pixelSize: 11
                                     }
                                     // Поделиться (копировать + QR).

@@ -29,6 +29,7 @@
 #include <QByteArray>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QNetworkProxy>
 #include <QHostAddress>
 #include <QNetworkInterface>
@@ -2022,53 +2023,122 @@ void VlessController::toggle()
 // Меряем время TCP-рукопожатия (от момента, когда имя уже разрезолвлено),
 // как «TCP ping» в Happ/v2rayN. Для заблокированного IP честно покажет «—».
 // hysteria2/tuic работают по UDP — для них пинг не меряем (-4).
+// «Пинг» = настоящая проверка, как url-test в Hiddify: поднимаем отдельный sing-box без
+// TUN (по mixed-порту на каждый сервер), через каждый сервер запрашиваем
+// http://cp.cloudflare.com/generate_204 и показываем время до ответа. Раньше мерили только
+// TCP-коннект к порту сервера — порт открыт, а сам протокол (reality, ключ, блокировка)
+// не проходит, и пинг «зелёный», а подключиться нельзя.
+// Тестовый sing-box ходит мимо нашего TUN (auto_detect_interface), так что работает и при
+// включённом VPN. rawtun-ключи проверяются только когда их обёртка уже поднята (мы к ним
+// подключены), иначе -4.
 void VlessController::pingAll()
 {
     if (m_pingPending > 0)
         return;
+    struct Test { QString key; Server s; };
+    QList<Test> tests;
     QSet<QString> seen;
     for (const Server &s : m_serversData) {
         const QString key = s.host + QLatin1Char(':') + QString::number(s.port);
         if (seen.contains(key))
             continue;
         seen.insert(key);
-        if (isUdpProto(s.proto)) {
+        if (!s.unsupported.isEmpty()) {
+            m_pings[key] = -2;
+            continue;
+        }
+        if (s.rawtun && !(m_connected && m_rawtunServer == s.host)) {
             m_pings[key] = -4;
             continue;
         }
         m_pings[key] = -3;
-
-        auto *sock = new QTcpSocket(this);
-        // Пинг идёт мимо прокси из окружения и мимо системного.
-        sock->setProxy(QNetworkProxy::NoProxy);
-        auto timer = std::make_shared<QElapsedTimer>();
-        auto *deadline = new QTimer(sock);
-        deadline->setSingleShot(true);
-        ++m_pingPending;
-
-        auto finish = [this, sock, key](int ms) {
-            if (sock->property("done").toBool())
-                return;
-            sock->setProperty("done", true);
-            m_pings[key] = ms;
-            sock->abort();
-            sock->deleteLater();
-            --m_pingPending;
-            emit pingsChanged();
-            if (m_pingPending == 0)
-                emit pingingChanged();
-        };
-        connect(sock, &QTcpSocket::hostFound, this, [timer]() { timer->restart(); });
-        connect(sock, &QTcpSocket::connected, this, [timer, finish]() {
-            finish(int(qMax<qint64>(1, timer->elapsed())));
-        });
-        connect(sock, &QTcpSocket::errorOccurred, this, [finish](QAbstractSocket::SocketError) { finish(-2); });
-        connect(deadline, &QTimer::timeout, this, [finish]() { finish(-2); });
-
-        timer->start();
-        deadline->start(3000);
-        sock->connectToHost(s.host, quint16(s.port));
+        tests.append({key, s});
     }
+    if (tests.isEmpty()) {
+        emit pingsChanged();
+        return;
+    }
+
+    const int basePort = 21950;
+    QJsonArray inbounds, outbounds, rules;
+    for (int i = 0; i < tests.size(); ++i) {
+        const QString in = QStringLiteral("in-%1").arg(i), out = QStringLiteral("out-%1").arg(i);
+        inbounds.append(QJsonObject{{"type","mixed"},{"tag",in},{"listen","127.0.0.1"},
+                                    {"listen_port", basePort + i}});
+        outbounds.append(buildOutbound(tests[i].s, out));
+        rules.append(QJsonObject{{"inbound", QJsonArray{in}},{"action","route"},{"outbound",out}});
+    }
+    outbounds.append(QJsonObject{{"type","direct"},{"tag","direct"}});
+    QJsonObject root;
+    root["log"] = QJsonObject{{"level","error"}};
+    root["dns"] = QJsonObject{
+        {"servers", QJsonArray{QJsonObject{{"tag","local"},{"type","udp"},{"server","77.88.8.8"}}}},
+        {"strategy","ipv4_only"}};
+    root["inbounds"] = inbounds;
+    root["outbounds"] = outbounds;
+    root["route"] = QJsonObject{{"rules",rules},{"final","direct"},{"auto_detect_interface",true},
+                                {"default_domain_resolver", QJsonObject{{"server","local"}}}};
+    const QString cfg = dataDir() + QStringLiteral("/ping-config.json");
+    {
+        QFile f(cfg);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            for (const Test &t : tests) m_pings[t.key] = -2;
+            emit pingsChanged();
+            return;
+        }
+        f.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    }
+
+    auto *proc = new QProcess(this);
+    proc->setProgram(singBoxPath());
+    proc->setArguments({QStringLiteral("run"), QStringLiteral("-c"), QDir::toNativeSeparators(cfg)});
+    proc->setWorkingDirectory(QDir::toNativeSeparators(dataDir()));
+    proc->setStandardOutputFile(QProcess::nullDevice());
+    proc->setStandardErrorFile(dataDir() + QStringLiteral("/ping-sing-box.err"), QIODevice::Truncate);
+#ifdef Q_OS_WIN
+    proc->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) {
+        a->flags |= CREATE_NO_WINDOW;
+    });
+#endif
+    proc->start();
+
+    m_pingPending = tests.size();
     emit pingsChanged();
     emit pingingChanged();
+
+    auto *nam = new QNetworkAccessManager(this);
+    auto finishAll = [this, proc, nam, cfg]() {
+        proc->kill();
+        proc->waitForFinished(1500);
+        proc->deleteLater();
+        nam->deleteLater();
+        QFile::remove(cfg);
+        emit pingingChanged();
+    };
+
+    // Даём тестовому sing-box подняться, потом стреляем запросами параллельно.
+    QTimer::singleShot(1200, this, [this, tests, basePort, nam, finishAll]() {
+        for (int i = 0; i < tests.size(); ++i) {
+            const QString key = tests[i].key;
+            QNetworkRequest req(QUrl(QStringLiteral("http://cp.cloudflare.com/generate_204")));
+            req.setTransferTimeout(8000);
+            auto *timer = new QElapsedTimer;
+            timer->start();
+            // Отдельный прокси на запрос: через свой mixed-порт = свой сервер.
+            auto *perNam = new QNetworkAccessManager(nam);
+            perNam->setProxy(QNetworkProxy(QNetworkProxy::HttpProxy, QStringLiteral("127.0.0.1"),
+                                           quint16(basePort + i)));
+            QNetworkReply *r = perNam->get(req);
+            connect(r, &QNetworkReply::finished, this, [this, r, timer, key, finishAll]() {
+                const int code = r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                const bool ok = r->error() == QNetworkReply::NoError && (code == 204 || code == 200);
+                m_pings[key] = ok ? int(qMax<qint64>(1, timer->elapsed())) : -2;
+                delete timer;
+                r->deleteLater();
+                emit pingsChanged();
+                if (--m_pingPending == 0)
+                    finishAll();
+            });
+        }
+    });
 }
