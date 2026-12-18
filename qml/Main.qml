@@ -945,6 +945,70 @@ Window {
 
                         Rectangle { Layout.fillWidth: true; Layout.topMargin: 16; height: 1; color: Qt.rgba(1,1,1,0.06) }
 
+                        // — Программы-исключения —
+                        Text { text: qsTr("Программы-исключения"); color: win.textHi; font.pixelSize: 13; font.weight: Font.Medium
+                               Layout.topMargin: 16; Layout.bottomMargin: 6 }
+                        Text { Layout.fillWidth: true; wrapMode: Text.WordWrap
+                               text: qsTr("Весь трафик этих программ идёт мимо VPN. Применяется при следующем подключении.")
+                               color: win.textLo; font.pixelSize: 11; Layout.bottomMargin: 8 }
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 8
+                            Rectangle {
+                                Layout.fillWidth: true; height: 30; color: "transparent"
+                                TextField {
+                                    id: appInput; anchors.fill: parent
+                                    color: win.textHi; font.pixelSize: 12
+                                    placeholderText: qsTr("например: steam.exe")
+                                    placeholderTextColor: Qt.rgba(0.5,0.56,0.45,0.6)
+                                    background: Rectangle { color: "transparent"
+                                        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Qt.rgba(1,1,1,0.12) } }
+                                    onAccepted: { if (text.trim().length) { Vpn.addBypassApp(text.trim()); text=""; } }
+                                }
+                            }
+                            Rectangle {
+                                width: 32; height: 30; radius: 0
+                                color: Qt.rgba(win.accent.r,win.accent.g,win.accent.b,0.10)
+                                border.color: Qt.rgba(win.accent.r,win.accent.g,win.accent.b,0.3); border.width: 1
+                                Text { anchors.centerIn: parent; text: "+"; color: win.accent; font.pixelSize: 16 }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    onClicked: { if (appInput.text.trim().length) { Vpn.addBypassApp(appInput.text.trim()); appInput.text=""; } } }
+                            }
+                        }
+                        Rectangle {
+                            Layout.fillWidth: true; Layout.topMargin: 8; height: 32
+                            color: pickAppM.containsMouse ? Qt.rgba(win.accent.r,win.accent.g,win.accent.b,0.14)
+                                                           : Qt.rgba(win.accent.r,win.accent.g,win.accent.b,0.08)
+                            border.color: Qt.rgba(win.accent.r,win.accent.g,win.accent.b,0.3); border.width: 1
+                            Text { anchors.centerIn: parent; text: qsTr("Выбрать программу…"); color: win.accent; font.pixelSize: 12 }
+                            MouseArea { id: pickAppM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: Vpn.pickBypassApp() }
+                        }
+                        ListView {
+                            id: appList
+                            readonly property int rowH: 24
+                            readonly property int maxRows: 5
+                            Layout.fillWidth: true
+                            Layout.topMargin: count > 0 ? 6 : 0
+                            Layout.preferredHeight: Math.min(count, maxRows) * rowH
+                            clip: true
+                            model: Vpn.bypassApps
+                            boundsBehavior: Flickable.StopAtBounds
+                            ScrollBar.vertical: ScrollBar {
+                                policy: appList.count > appList.maxRows ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+                            }
+                            delegate: RowLayout {
+                                width: appList.width - (appList.count > appList.maxRows ? 10 : 0)
+                                height: appList.rowH; spacing: 6
+                                Text { Layout.fillWidth: true; text: "•  " + modelData; color: win.textLo; font.pixelSize: 12; elide: Text.ElideRight }
+                                Rectangle { width: 18; height: 18; radius: 0
+                                    color: adel.containsMouse ? Qt.rgba(0.9,0.3,0.2,0.25) : "transparent"
+                                    Text { anchors.centerIn: parent; text: "×"; color: win.textLo; font.pixelSize: 12 }
+                                    MouseArea { id: adel; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: Vpn.removeBypassApp(index) } }
+                            }
+                        }
+
+                        Rectangle { Layout.fillWidth: true; Layout.topMargin: 16; height: 1; color: Qt.rgba(1,1,1,0.06) }
+
                         // — Обновления —
                         Text { text: qsTr("Обновления"); color: win.textHi; font.pixelSize: 13; font.weight: Font.Medium
                                Layout.topMargin: 16; Layout.bottomMargin: 6 }

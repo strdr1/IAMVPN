@@ -19,6 +19,7 @@
 #include <QFile>
 #include <QDir>
 #include <QFileInfo>
+#include <QFileDialog>
 #include <QDateTime>
 #include <QUrl>
 #include <QUrlQuery>
@@ -189,6 +190,7 @@ VlessController::VlessController(Store *store, QObject *parent)
             kDefaultTgProxy).toString();
         // Сайты-исключения.
         m_bypassSites = m_store->setting(QStringLiteral("bypassSites")).toStringList();
+        m_bypassApps = m_store->setting(QStringLiteral("bypassApps")).toStringList();
         // Использовать ли zapret (по умолчанию да).
 #ifdef Q_OS_WIN
         m_useZapret = m_store->setting(QStringLiteral("useZapret"), true).toBool();
@@ -459,6 +461,55 @@ void VlessController::removeBypassSite(int index)
     if (m_store) m_store->setSetting(QStringLiteral("bypassSites"), m_bypassSites);
     syncZapretExclude();
     emit bypassSitesChanged();
+}
+
+// ── Программы-исключения (весь трафик программы мимо VPN) ────────────────
+// В конфиг sing-box идут как правило process_name → direct. Изменения применяются
+// при следующем подключении (как и у сайтов-исключений).
+void VlessController::addBypassApp(const QString &nameOrPath)
+{
+    QString n = QFileInfo(nameOrPath.trimmed()).fileName();
+    if (n.isEmpty())
+        return;
+#ifdef Q_OS_WIN
+    if (!n.endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive))
+        n += QStringLiteral(".exe");
+#endif
+    for (const QString &x : m_bypassApps)
+        if (x.compare(n, Qt::CaseInsensitive) == 0)
+            return;
+    m_bypassApps << n;
+    if (m_store) m_store->setSetting(QStringLiteral("bypassApps"), m_bypassApps);
+    emit bypassAppsChanged();
+}
+
+void VlessController::removeBypassApp(int index)
+{
+    if (index < 0 || index >= m_bypassApps.size())
+        return;
+    m_bypassApps.removeAt(index);
+    if (m_store) m_store->setSetting(QStringLiteral("bypassApps"), m_bypassApps);
+    emit bypassAppsChanged();
+}
+
+void VlessController::pickBypassApp()
+{
+#ifdef Q_OS_WIN
+    const QString filter = QStringLiteral("Программы (*.exe)");
+    const QString start = QStringLiteral("C:/Program Files");
+#else
+    const QString filter = QString();
+    const QString start = QStringLiteral("/Applications");
+#endif
+    QString f = QFileDialog::getOpenFileName(nullptr, QStringLiteral("Программа мимо VPN"), start, filter);
+    if (f.isEmpty())
+        return;
+#ifdef Q_OS_MACOS
+    // Выбрали .app — берём имя исполняемого файла (обычно совпадает с именем бандла).
+    if (f.endsWith(QStringLiteral(".app")))
+        f = QFileInfo(f).completeBaseName();
+#endif
+    addBypassApp(f);
 }
 
 // Пишем сайты-исключения в zapret list-exclude-user.txt, чтобы zapret их
@@ -1195,6 +1246,21 @@ QString VlessController::buildConfig(const QList<Server> &list) const
             bypassDomains.append(d);
         rules.append(QJsonObject{
             {"domain_suffix", bypassDomains},
+            {"action","route"},{"outbound","direct"}});
+    }
+    // Программы-исключения — весь их трафик direct (мимо VPN).
+    if (!m_bypassApps.isEmpty()) {
+        QJsonArray names;
+        for (const QString &n : m_bypassApps) {
+            names.append(n);
+#ifdef Q_OS_WIN
+            // Windows отдаёт имя процесса с тем регистром, как файл лежит на диске;
+            // добавим и нижний, на случай если ввели руками в другом регистре.
+            if (n.toLower() != n) names.append(n.toLower());
+#endif
+        }
+        rules.append(QJsonObject{
+            {"process_name", names},
             {"action","route"},{"outbound","direct"}});
     }
     // .ru домены и российские IP — direct (мимо VPN). Только если включено.

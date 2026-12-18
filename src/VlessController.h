@@ -53,6 +53,8 @@ class VlessController : public QObject
     Q_PROPERTY(QString tgProxyLink READ tgProxyLink WRITE setTgProxyLink NOTIFY tgProxyLinkChanged)
     // Список доменов-исключений: мимо VPN И мимо zapret (direct).
     Q_PROPERTY(QStringList bypassSites READ bypassSites NOTIFY bypassSitesChanged)
+    // Программы-исключения (имена .exe): весь их трафик идёт мимо VPN.
+    Q_PROPERTY(QStringList bypassApps READ bypassApps NOTIFY bypassAppsChanged)
     // Использовать ли обход DPI (zapret) вместе с VPN.
     Q_PROPERTY(bool useZapret READ useZapret WRITE setUseZapret NOTIFY useZapretChanged)
     // TCP-пинг серверов: ключ "host:port" -> мс; -2 не отвечает, -3 измеряется, -4 UDP.
@@ -78,6 +80,7 @@ public:
     QString tgProxyLink() const { return m_tgProxyLink; }
     void setTgProxyLink(const QString &v);
     QStringList bypassSites() const { return m_bypassSites; }
+    QStringList bypassApps() const { return m_bypassApps; }
     bool useZapret() const { return m_useZapret; }
     void setUseZapret(bool v);
     QVariantMap pings() const { return m_pings; }
@@ -104,6 +107,11 @@ public slots:
     // Управление списком сайтов-исключений (мимо VPN и zapret).
     void addBypassSite(const QString &domain);
     void removeBypassSite(int index);
+    // Программы-исключения: имя .exe (или путь — возьмём имя файла).
+    void addBypassApp(const QString &nameOrPath);
+    void removeBypassApp(int index);
+    // Окно выбора .exe; выбранная программа сразу добавляется в исключения.
+    void pickBypassApp();
     // Запустить локальный Telegram-прокси (tg-ws-proxy через Cloudflare).
     void launchTgProxy();
     // Подключиться к выбранному серверу (или к группе «Авто»).
@@ -125,6 +133,7 @@ signals:
     void routeRuDirectChanged();
     void tgProxyLinkChanged();
     void bypassSitesChanged();
+    void bypassAppsChanged();
     void useZapretChanged();
     void pingsChanged();
     void pingingChanged();
@@ -239,7 +248,8 @@ private:
     bool m_connecting = false;
     bool m_routeRuDirect = true;   // по умолчанию .ru мимо VPN
     QString m_tgProxyLink;         // tg://-ссылка на MTProto-прокси
-    QStringList m_bypassSites;     // домены-исключения (мимо VPN и zapret)
+    QStringList m_bypassSites;
+    QStringList m_bypassApps;      // программы-исключения (имена .exe, мимо VPN)     // домены-исключения (мимо VPN и zapret)
     bool m_useZapret = true;       // включён ли обход DPI вместе с VPN
     QString m_statusText = QStringLiteral("Не подключено");
 

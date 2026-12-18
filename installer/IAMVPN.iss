@@ -4,7 +4,7 @@
 ; ─────────────────────────────────────────────────────────────────────────
 
 #define AppName "IAMVPN"
-#define AppVersion "1.5.3"
+#define AppVersion "1.6.0"
 #define AppPublisher "IAMVPN"
 #define AppExe "IAMVPN.exe"
 
