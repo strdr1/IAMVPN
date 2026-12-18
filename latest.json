@@ -1,6 +1,6 @@
 {
-  "version": "1.6.1",
+  "version": "1.6.2",
   "url": "https://github.com/strdr1/IAMVPN/releases/latest/download/IAMVPN-Setup.exe",
   "url_mac": "https://github.com/strdr1/IAMVPN/releases/latest/download/IAMVPN-mac.dmg",
-  "notes": "v1.6.1: Установщик теперь сам закрывает работающий движок VPN: раньше при обновлении поверх запущенной программы оставался старый sing-box (ошибки «unknown transport type: xhttp», скачивание гео-списков)."
+  "notes": "v1.6.2: Настоящий пинг: кнопка «Пинг» теперь проверяет, что через сервер реально ходит трафик, а не просто что открыт порт."
 }
