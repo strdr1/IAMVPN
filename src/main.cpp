@@ -38,7 +38,7 @@ int main(int argc, char *argv[])
     QApplication app(argc, argv);
 
     QApplication::setApplicationName(QStringLiteral("IAMVPN"));
-    QApplication::setApplicationVersion(QStringLiteral("1.6.2"));
+    QApplication::setApplicationVersion(QStringLiteral("1.6.3"));
     QApplication::setOrganizationName(QStringLiteral("IAMVPN"));
     // Одна копия на пользователя: вторая подняла бы свой sing-box поверх первого,
     // и TUN-адаптер упал бы с "The object already exists".
