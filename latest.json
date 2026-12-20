@@ -1,6 +1,6 @@
 {
-  "version": "1.7.0",
+  "version": "1.7.1",
   "url": "https://github.com/strdr1/IAMVPN/releases/latest/download/IAMVPN-Setup.exe",
   "url_mac": "https://github.com/strdr1/IAMVPN/releases/latest/download/IAMVPN-mac.dmg",
-  "notes": "v1.7.0: Протокол rawtun можно выбрать прямо в ключе: rawtun=132, rawtun=200 или список rawtun=140-160."
+  "notes": "v1.7.1: Исправлены ключи с выбором протокола (rawtun=132/200/150-160): rawtun больше не путает сессии разных клиентов."
 }
