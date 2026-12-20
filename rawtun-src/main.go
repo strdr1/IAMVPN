@@ -16,6 +16,7 @@ import (
 	"flag"
 	"log"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +32,8 @@ var (
 	bind    = flag.String("bind", "0.0.0.0", "local IPv4 address for the raw socket (client: the physical NIC)")
 	forward = flag.String("forward", "127.0.0.1:443", "server: UDP address of the real VPN service")
 	idle    = flag.Duration("idle", 3*time.Minute, "server: drop a client after this much silence")
+	debug   = flag.Bool("debug", false, "server: log every received packet's header")
+	stripe  = flag.Int("stripe", 1, "client: spread packets over up to N working protocols (1 = use one)")
 )
 
 // Wire header, shaped as a UDP-Lite header so NAT boxes that track ports keep working:
@@ -51,11 +54,31 @@ func putHdr(b []byte, sport, dport uint16) {
 	binary.BigEndian.PutUint16(b[6:], 0xFFFF)
 }
 
+// parseProtos reads "136,132,140-150": single numbers and inclusive ranges, 1..255,
+// skipping TCP/UDP/ICMP (which the wrapper exists to avoid) and duplicates.
 func parseProtos(s string) []int {
 	var out []int
-	for _, p := range strings.Split(s, ",") {
-		if n, err := strconv.Atoi(strings.TrimSpace(p)); err == nil && n > 0 && n < 256 {
+	seen := map[int]bool{}
+	add := func(n int) {
+		if n > 0 && n < 256 && n != 1 && n != 6 && n != 17 && !seen[n] {
+			seen[n] = true
 			out = append(out, n)
+		}
+	}
+	for _, p := range strings.Split(s, ",") {
+		p = strings.TrimSpace(p)
+		if a, b, ok := strings.Cut(p, "-"); ok {
+			lo, e1 := strconv.Atoi(strings.TrimSpace(a))
+			hi, e2 := strconv.Atoi(strings.TrimSpace(b))
+			if e1 == nil && e2 == nil {
+				for n := lo; n <= hi; n++ {
+					add(n)
+				}
+			}
+			continue
+		}
+		if n, err := strconv.Atoi(p); err == nil {
+			add(n)
 		}
 	}
 	return out
@@ -79,17 +102,25 @@ func main() {
 
 // ── Client ──────────────────────────────────────────────────────────────
 
+// path is one IP protocol the client sends on. With -stripe > 1 the client keeps several
+// and deals packets out round-robin over the live ones, so throttling or blocking one
+// protocol costs only its share of the traffic.
+type path struct {
+	proto  int
+	raw    *net.IPConn
+	lastRx atomic.Int64 // unix nanos of the last packet (data or probe ack) from the server
+}
+
 func runClient(protos []int) {
 	srv := net.ParseIP(*server)
 	if srv == nil {
 		log.Fatal("client: -server must be an IPv4 address")
 	}
-	proto := pickProto(srv, protos)
-	network := "ip4:" + strconv.Itoa(proto)
-	raw, err := net.ListenIP(network, &net.IPAddr{IP: net.ParseIP(*bind)})
-	if err != nil {
-		log.Fatalf("raw socket (%s, needs admin): %v", network, err)
+	want := *stripe
+	if want < 1 {
+		want = 1
 	}
+	paths := pickPaths(srv, protos, want)
 	laddr, err := net.ResolveUDPAddr("udp4", *listen)
 	if err != nil {
 		log.Fatal(err)
@@ -98,11 +129,13 @@ func runClient(protos []int) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	_ = raw.SetReadBuffer(4 << 20)
-	_ = raw.SetWriteBuffer(4 << 20)
 	_ = udp.SetReadBuffer(4 << 20)
 	_ = udp.SetWriteBuffer(4 << 20)
-	log.Printf("client: %s <-> %s over %s (proto %d)", *listen, srv, network, proto)
+	var names []string
+	for _, p := range paths {
+		names = append(names, strconv.Itoa(p.proto))
+	}
+	log.Printf("client: %s <-> %s over proto %s", *listen, srv, strings.Join(names, ","))
 
 	// Each local UDP peer (one per VPN connection) gets its own session id = wire source port.
 	var mu sync.Mutex
@@ -111,37 +144,68 @@ func runClient(protos []int) {
 	next := uint16(40000)
 	dst := &net.IPAddr{IP: srv}
 
-	// Keep the chosen path warm and detect if it dies (NAT timeout): a background prober.
+	// Per-path keepalive: keeps NAT state warm and tells which paths are alive.
 	go func() {
 		p := make([]byte, hdrLen)
 		putHdr(p, probeID, probePort)
-		for range time.Tick(20 * time.Second) {
-			_, _ = raw.WriteToIP(p, dst)
+		every := 20 * time.Second
+		if len(paths) > 1 {
+			every = 5 * time.Second
+		}
+		for range time.Tick(every) {
+			for _, pt := range paths {
+				_, _ = pt.raw.WriteToIP(p, dst)
+			}
 		}
 	}()
 
-	go func() { // server -> app
-		buf := make([]byte, 65535)
-		for {
-			n, from, err := raw.ReadFromIP(buf)
-			if err != nil {
-				log.Fatalf("raw read: %v", err)
+	for _, pt := range paths { // server -> app, one reader per protocol
+		go func(pt *path) {
+			buf := make([]byte, 65535)
+			for {
+				n, from, err := pt.raw.ReadFromIP(buf)
+				if err != nil {
+					log.Fatalf("raw read (proto %d): %v", pt.proto, err)
+				}
+				if !from.IP.Equal(srv) || n < hdrLen {
+					continue
+				}
+				pt.lastRx.Store(time.Now().UnixNano())
+				id := binary.BigEndian.Uint16(buf[2:]) // server echoes our id as destination port
+				if id == probeAck {
+					continue
+				}
+				mu.Lock()
+				peer := byID[id]
+				mu.Unlock()
+				if peer != nil {
+					_, _ = udp.WriteToUDP(buf[hdrLen:n], peer)
+				}
 			}
-			if !from.IP.Equal(srv) || n < hdrLen {
-				continue
-			}
-			id := binary.BigEndian.Uint16(buf[2:]) // server echoes our id as destination port
-			if id == probeAck {
-				continue
-			}
-			mu.Lock()
-			peer := byID[id]
-			mu.Unlock()
-			if peer != nil {
-				_, _ = udp.WriteToUDP(buf[hdrLen:n], peer)
+		}(pt)
+	}
+
+	// Live paths: heard from within deadAfter. If none is, use all (the server may just be quiet).
+	const deadAfter = int64(20 * time.Second)
+	var rr uint32
+	live := make([]*path, 0, len(paths))
+	pick := func() *path {
+		if len(paths) == 1 {
+			return paths[0]
+		}
+		now := time.Now().UnixNano()
+		live = live[:0]
+		for _, p := range paths {
+			if now-p.lastRx.Load() < deadAfter {
+				live = append(live, p)
 			}
 		}
-	}()
+		if len(live) == 0 {
+			live = append(live, paths...)
+		}
+		rr++
+		return live[rr%uint32(len(live))]
+	}
 
 	buf := make([]byte, 65535)
 	for { // app -> server
@@ -166,60 +230,86 @@ func runClient(protos []int) {
 		}
 		mu.Unlock()
 		putHdr(buf, id, 443)
-		if _, err := raw.WriteToIP(buf[:hdrLen+n], dst); err != nil {
-			log.Printf("raw write: %v", err)
+		pt := pick()
+		if _, err := pt.raw.WriteToIP(buf[:hdrLen+n], dst); err != nil {
+			log.Printf("raw write (proto %d): %v", pt.proto, err)
 		}
 	}
 }
 
-// pickProto returns the first protocol the server answers a probe on. If none answer (the
-// server may be old / single-protocol, or the probe reply was lost), it falls back to the
-// first protocol in the list so a working server is still tried.
-func pickProto(srv net.IP, protos []int) int {
-	type res struct {
-		proto int
-		ok    bool
-	}
+// pickPaths probes every protocol in the list at once and returns up to max of those the
+// server answers, in list order. If none answer (old single-protocol server, lost replies),
+// it falls back to the first protocol so a working server is still tried.
+func pickPaths(srv net.IP, protos []int, max int) []*path {
 	dst := &net.IPAddr{IP: srv}
 	probe := make([]byte, hdrLen)
 	putHdr(probe, probeID, probePort)
-
+	var all []*path
 	for _, p := range protos {
 		raw, err := net.ListenIP("ip4:"+strconv.Itoa(p), &net.IPAddr{IP: net.ParseIP(*bind)})
 		if err != nil {
 			log.Printf("probe proto %d: %v", p, err)
 			continue
 		}
-		ch := make(chan bool, 1)
-		go func() {
+		_ = raw.SetReadBuffer(4 << 20)
+		_ = raw.SetWriteBuffer(4 << 20)
+		all = append(all, &path{proto: p, raw: raw})
+	}
+	if len(all) == 0 {
+		log.Fatal("raw socket: none could be opened (needs admin/root and -bind <NIC IPv4>)")
+	}
+	var wg sync.WaitGroup
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for _, pt := range all {
+		wg.Add(1)
+		go func(pt *path) {
+			defer wg.Done()
 			buf := make([]byte, 1500)
-			_ = raw.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
+			_ = pt.raw.SetReadDeadline(deadline)
 			for {
-				n, from, err := raw.ReadFromIP(buf)
+				n, from, err := pt.raw.ReadFromIP(buf)
 				if err != nil {
-					ch <- false
 					return
 				}
 				if from.IP.Equal(srv) && n >= hdrLen && binary.BigEndian.Uint16(buf[2:]) == probeAck {
-					ch <- true
+					pt.lastRx.Store(time.Now().UnixNano())
 					return
 				}
 			}
-		}()
-		for i := 0; i < 3; i++ {
-			_, _ = raw.WriteToIP(probe, dst)
-			time.Sleep(120 * time.Millisecond)
-		}
-		ok := <-ch
-		raw.Close()
-		if ok {
-			log.Printf("probe: proto %d works", p)
-			return p
-		}
-		log.Printf("probe: proto %d no answer", p)
+		}(pt)
 	}
-	log.Printf("probe: none answered, falling back to proto %d", protos[0])
-	return protos[0]
+	for i := 0; i < 3; i++ {
+		for _, pt := range all {
+			_, _ = pt.raw.WriteToIP(probe, dst)
+		}
+		time.Sleep(120 * time.Millisecond)
+	}
+	wg.Wait()
+
+	var ok []*path
+	for _, pt := range all {
+		_ = pt.raw.SetReadDeadline(time.Time{})
+		if pt.lastRx.Load() != 0 && len(ok) < max {
+			log.Printf("probe: proto %d works", pt.proto)
+			ok = append(ok, pt)
+			continue
+		}
+		if pt.lastRx.Load() == 0 {
+			log.Printf("probe: proto %d no answer", pt.proto)
+		}
+		pt.raw.Close()
+	}
+	if len(ok) == 0 {
+		log.Printf("probe: none answered, falling back to proto %d", all[0].proto)
+		raw, err := net.ListenIP("ip4:"+strconv.Itoa(all[0].proto), &net.IPAddr{IP: net.ParseIP(*bind)})
+		if err != nil {
+			log.Fatalf("raw socket (proto %d): %v", all[0].proto, err)
+		}
+		_ = raw.SetReadBuffer(4 << 20)
+		_ = raw.SetWriteBuffer(4 << 20)
+		ok = []*path{{proto: all[0].proto, raw: raw}}
+	}
+	return ok
 }
 
 // ── Server ──────────────────────────────────────────────────────────────
@@ -227,6 +317,10 @@ func pickProto(srv net.IP, protos []int) int {
 type session struct {
 	conn *net.UDPConn
 	seen time.Time
+	// Protocols the client used recently: replies are dealt out over them (striping).
+	pmu    sync.Mutex
+	protos map[int]time.Time
+	rr     uint32
 	// Destination address used in the UDP-Lite pseudo-header of replies (see csumDst()).
 	csum atomic.Pointer[net.IP]
 }
@@ -261,22 +355,36 @@ func localIPFor(client net.IP) net.IP {
 
 // seal writes the 8-byte header with a valid UDP-Lite checksum (coverage: header only).
 // pkt is the whole datagram (header + payload); src/dst are the pseudo-header addresses.
+// seal fills the 8-byte UDP-Lite header with FULL checksum coverage (the whole datagram),
+// so a receiving kernel accepts it with the default UDPLITE_RECV_CSCOV of 0 (= full). Partial
+// coverage (header only) needs the peer to lower its RECV_CSCOV, which not every stack honours
+// for larger packets, so we just checksum everything.
 func seal(pkt []byte, sport, dport uint16, src, dst net.IP) {
 	binary.BigEndian.PutUint16(pkt[0:], sport)
 	binary.BigEndian.PutUint16(pkt[2:], dport)
-	binary.BigEndian.PutUint16(pkt[4:], hdrLen)
+	// Full, explicit coverage: coverage field = total length, checksum over the whole datagram.
+	// Partial coverage (header only) works for tiny control packets but a receiving kernel drops
+	// larger partial-coverage datagrams, so cover everything.
+	cov := len(pkt)
+	if cov > 0xFFFF {
+		cov = 0xFFFF
+	}
+	binary.BigEndian.PutUint16(pkt[4:], uint16(cov))
 	pkt[6], pkt[7] = 0, 0
 	var sum uint32
 	add := func(b []byte) {
 		for i := 0; i+1 < len(b); i += 2 {
 			sum += uint32(b[i])<<8 | uint32(b[i+1])
 		}
+		if len(b)&1 == 1 {
+			sum += uint32(b[len(b)-1]) << 8
+		}
 	}
 	add(src.To4())
 	add(dst.To4())
 	sum += 136
 	sum += uint32(len(pkt))
-	add(pkt[:hdrLen])
+	add(pkt)
 	for sum>>16 != 0 {
 		sum = sum&0xFFFF + sum>>16
 	}
@@ -310,7 +418,7 @@ func runServer(protos []int) {
 		}
 	}()
 
-	var wg sync.WaitGroup
+	conns := map[int]*net.IPConn{}
 	for _, p := range protos {
 		network := "ip4:" + strconv.Itoa(p)
 		raw, err := net.ListenIP(network, &net.IPAddr{IP: net.ParseIP(*bind)})
@@ -320,18 +428,65 @@ func runServer(protos []int) {
 		}
 		_ = raw.SetReadBuffer(4 << 20)
 		_ = raw.SetWriteBuffer(4 << 20)
+		conns[p] = raw
+	}
+	var wg sync.WaitGroup
+	for p, raw := range conns {
 		wg.Add(1)
-		go func(raw *net.IPConn, network string) {
+		go func(p int, raw *net.IPConn) {
 			defer wg.Done()
-			serveProto(raw, network, fwd, &mu, sessions)
-		}(raw, network)
+			serveProto(p, raw, conns, fwd, &mu, sessions)
+		}(p, raw)
 	}
 	wg.Wait()
 	log.Fatal("server: no raw socket could be opened")
 }
 
-func serveProto(raw *net.IPConn, network string, fwd *net.UDPAddr,
+// replyConn picks the raw socket for the next reply of a session: round-robin over the
+// protocols the client sent on within the last 20 s (just the one for a single-path client).
+func (s *session) replyConn(conns map[int]*net.IPConn, fallback *net.IPConn) *net.IPConn {
+	s.pmu.Lock()
+	defer s.pmu.Unlock()
+	if len(s.protos) <= 1 {
+		for p := range s.protos {
+			if c := conns[p]; c != nil {
+				return c
+			}
+		}
+		return fallback
+	}
+	now := time.Now()
+	var live []int
+	for p, t := range s.protos {
+		if now.Sub(t) < 20*time.Second {
+			live = append(live, p)
+		} else if now.Sub(t) > time.Minute {
+			delete(s.protos, p)
+		}
+	}
+	if len(live) == 0 {
+		return fallback
+	}
+	sort.Ints(live)
+	s.rr++
+	if c := conns[live[s.rr%uint32(len(live))]]; c != nil {
+		return c
+	}
+	return fallback
+}
+
+func (s *session) markProto(p int) {
+	s.pmu.Lock()
+	if s.protos == nil {
+		s.protos = map[int]time.Time{}
+	}
+	s.protos[p] = time.Now()
+	s.pmu.Unlock()
+}
+
+func serveProto(proto int, raw *net.IPConn, conns map[int]*net.IPConn, fwd *net.UDPAddr,
 	mu *sync.Mutex, sessions map[string]*session) {
+	network := "ip4:" + strconv.Itoa(proto)
 	// Checksum mode chosen by a client before its session exists: key -> private IP.
 	modes := map[string]net.IP{}
 	buf := make([]byte, 65535)
@@ -351,6 +506,14 @@ func serveProto(raw *net.IPConn, network string, fwd *net.UDPAddr,
 		src := localIPFor(client)
 		dst := &net.IPAddr{IP: client}
 		body := buf[hdrLen:n]
+
+		if *debug {
+			head := n
+			if head > 24 {
+				head = 24
+			}
+			log.Printf("rx %s on %s n=%d sport=%d dport=%d hdr=% x", client, network, n, id, dport, buf[:head])
+		}
 
 		// Control packets from kernel-socket clients.
 		if dport == probePort && len(body) >= 5 && string(body[:4]) == "RTUN" {
@@ -406,6 +569,7 @@ func serveProto(raw *net.IPConn, network string, fwd *net.UDPAddr,
 			_ = conn.SetReadBuffer(4 << 20)
 			_ = conn.SetWriteBuffer(4 << 20)
 			s = &session{conn: conn}
+			s.markProto(proto)
 			cs := client
 			if m := modes[key]; m != nil {
 				cs = m
@@ -429,6 +593,7 @@ func serveProto(raw *net.IPConn, network string, fwd *net.UDPAddr,
 		}
 		s.seen = time.Now()
 		mu.Unlock()
+		s.markProto(proto)
 		_, _ = s.conn.Write(body)
 	}
 }

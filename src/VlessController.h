@@ -173,6 +173,8 @@ private:
         // в экзотический IP-протокол (136/47/132/253) мимо блокировки TCP/UDP/ICMP по IP.
         // Приложение само поднимает rawtun.exe на host:port, а sing-box ходит на 127.0.0.1:44300.
         bool rawtun = false;
+        QString rawtunProtos;   // rawtun=132 / rawtun=140-160: свой список IP-протоколов
+        int rawtunStripe = 1;   // rtstripe=N: раскладывать пакеты по N протоколам
         QString rawUri;     // исходная ссылка
         bool valid = false;
     };
@@ -255,7 +257,8 @@ private:
 
     QProcess *m_proc = nullptr;     // процесс sing-box
     QProcess *m_rawtun = nullptr;   // процесс rawtun.exe (Windows)
-    QString m_rawtunServer;         // IP, под который открыты правила брандмауэра rawtun
+    QString m_rawtunServer;
+    QString m_rawtunKey;            // host|protos|stripe запущенной обёртки         // IP, под который открыты правила брандмауэра rawtun
     Store *m_store = nullptr;       // хранилище ключей/настроек
     QNetworkAccessManager *m_nam = nullptr;
     int m_runId = 0;                // растёт при каждом старте — гасит устаревшие колбэки

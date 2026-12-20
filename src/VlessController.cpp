@@ -749,7 +749,13 @@ VlessController::Server VlessController::parseUri(const QString &uri) const
 
     // rawtun=1: UDP-прокси завернуть в экзотический IP-протокол мимо блокировки
     // TCP/UDP/ICMP по IP. Поддерживаем для UDP-based протоколов (hysteria2/tuic).
-    if (isTrue(qv(q, "rawtun")) && (s.proto == QLatin1String("hysteria2")
+    // rawtun=1 — протоколы по умолчанию; rawtun=132 или rawtun=140-160,200 — свой список.
+    const QString rtVal = qv(q, "rawtun").trimmed();
+    static const QRegularExpression kProtoList(QStringLiteral("^[0-9]{1,3}(-[0-9]{1,3})?(,[0-9]{1,3}(-[0-9]{1,3})?)*$"));
+    const bool rtCustom = rtVal != QLatin1String("1") && kProtoList.match(rtVal).hasMatch();
+    if (rtCustom) s.rawtunProtos = rtVal;
+    s.rawtunStripe = qMax(1, qv(q, "rtstripe").toInt());
+    if ((isTrue(rtVal) || rtCustom) && (s.proto == QLatin1String("hysteria2")
                                     || s.proto == QLatin1String("tuic"))) {
         // Поддерживается на Windows и macOS (там через root-помощник). На обеих —
         // только с IPv4-адресом сервера (имя могло бы резолвиться в другое место).
@@ -1506,28 +1512,29 @@ void VlessController::startRawtun(const Server &s)
         emit errorOccurred(QStringLiteral("Нет rawtun.exe рядом с движком — ключ rawtun не заработает"));
         return;
     }
-    // Если уже запущен под тот же сервер — ничего не делаем.
-    if (m_rawtun && m_rawtun->state() != QProcess::NotRunning && m_rawtunServer == s.host)
+    const QString protos = s.rawtunProtos.isEmpty() ? QString::fromLatin1(kRawtunProtos) : s.rawtunProtos;
+    const QString key = s.host + QLatin1Char('|') + protos + QLatin1Char('|') + QString::number(s.rawtunStripe);
+    // Если уже запущен под тот же сервер и те же протоколы — ничего не делаем.
+    if (m_rawtun && m_rawtun->state() != QProcess::NotRunning && m_rawtunKey == key)
         return;
     stopRawtun();
     m_rawtunServer = s.host;
+    m_rawtunKey = key;
 
-    // Правила брандмауэра: входящие пакеты каждого протокола только от этого сервера.
-    const QStringList protoList = QString::fromLatin1(kRawtunProtos).split(QLatin1Char(','));
-    for (const QString &p : protoList) {
-        const QString name = QStringLiteral("IAMVPN rawtun p%1").arg(p);
-        QProcess::execute(QStringLiteral("netsh"), {
-            QStringLiteral("advfirewall"), QStringLiteral("firewall"),
-            QStringLiteral("delete"), QStringLiteral("rule"),
-            QStringLiteral("name=") + name});
-        QProcess::execute(QStringLiteral("netsh"), {
-            QStringLiteral("advfirewall"), QStringLiteral("firewall"),
-            QStringLiteral("add"), QStringLiteral("rule"),
-            QStringLiteral("name=") + name,
-            QStringLiteral("dir=in"), QStringLiteral("action=allow"),
-            QStringLiteral("protocol=") + p,
-            QStringLiteral("remoteip=") + s.host});
-    }
+    // Правило брандмауэра: входящие пакеты ЛЮБОГО протокола, но только от этого сервера
+    // (для не-TCP/UDP протоколов Windows Firewall не ведёт состояние и режет ответы).
+    // Одно правило на все протоколы — список в ключе может быть любым.
+    const QString ruleName = QStringLiteral("IAMVPN rawtun any");
+    QProcess::execute(QStringLiteral("netsh"), {
+        QStringLiteral("advfirewall"), QStringLiteral("firewall"),
+        QStringLiteral("delete"), QStringLiteral("rule"), QStringLiteral("name=") + ruleName});
+    QProcess::execute(QStringLiteral("netsh"), {
+        QStringLiteral("advfirewall"), QStringLiteral("firewall"),
+        QStringLiteral("add"), QStringLiteral("rule"),
+        QStringLiteral("name=") + ruleName,
+        QStringLiteral("dir=in"), QStringLiteral("action=allow"),
+        QStringLiteral("protocol=any"),
+        QStringLiteral("remoteip=") + s.host});
 
     // Raw-сокет нужно привязать к IPv4 физической сетевухи. Без -bind он садится на
     // 0.0.0.0, и Windows отвечает "access forbidden" (а к адресу сетевухи — пускает).
@@ -1558,7 +1565,8 @@ void VlessController::startRawtun(const Server &s)
     m_rawtun->setProgram(exe);
     QStringList args{
         QStringLiteral("-mode"), QStringLiteral("client"),
-        QStringLiteral("-proto"), QString::fromLatin1(kRawtunProtos),
+        QStringLiteral("-proto"), protos,
+        QStringLiteral("-stripe"), QString::number(s.rawtunStripe),
         QStringLiteral("-server"), s.host,
         QStringLiteral("-listen"), QStringLiteral("127.0.0.1:44300")};
     if (!bindIp.isEmpty())
@@ -1592,8 +1600,14 @@ void VlessController::stopRawtun()
                 QStringLiteral("advfirewall"), QStringLiteral("firewall"),
                 QStringLiteral("delete"), QStringLiteral("rule"),
                 QStringLiteral("name=IAMVPN rawtun p") + p});
+        // Synchronous: startRawtun() re-adds this rule right after calling us.
+        QProcess::execute(QStringLiteral("netsh"), {
+            QStringLiteral("advfirewall"), QStringLiteral("firewall"),
+            QStringLiteral("delete"), QStringLiteral("rule"),
+            QStringLiteral("name=IAMVPN rawtun any")});
         m_rawtunServer.clear();
     }
+    m_rawtunKey.clear();
 }
 #else
 namespace {
@@ -1721,8 +1735,9 @@ static QString macNicIPv4()
 void VlessController::startRawtun(const Server &s)
 {
     const QString dir = dataDir();
-    QString args = QStringLiteral("-mode client -proto 136,47,132,253 -server %1 -listen 127.0.0.1:44300")
-                       .arg(s.host);
+    const QString protos = s.rawtunProtos.isEmpty() ? QStringLiteral("136,47,132,253") : s.rawtunProtos;
+    QString args = QStringLiteral("-mode client -proto %1 -stripe %2 -server %3 -listen 127.0.0.1:44300")
+                       .arg(protos).arg(s.rawtunStripe).arg(s.host);
     const QString bindIp = macNicIPv4();
     if (!bindIp.isEmpty())
         args += QStringLiteral(" -bind ") + bindIp;
@@ -1733,9 +1748,11 @@ void VlessController::startRawtun(const Server &s)
         f.close();
     }
     // New server -> restart; the helper reloads rt.args.
-    if (m_rawtunServer != s.host) {
+    const QString key = s.host + QLatin1Char('|') + protos + QLatin1Char('|') + QString::number(s.rawtunStripe);
+    if (m_rawtunKey != key) {
         touchFile(dir + QStringLiteral("/rt.restart"));
         m_rawtunServer = s.host;
+        m_rawtunKey = key;
     }
     touchFile(dir + QStringLiteral("/rt.run"));
 }
@@ -1745,6 +1762,7 @@ void VlessController::stopRawtun()
     const QString dir = dataDir();
     QFile::remove(dir + QStringLiteral("/rt.run"));
     m_rawtunServer.clear();
+    m_rawtunKey.clear();
 }
 #endif
 
