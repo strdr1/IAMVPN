@@ -15,6 +15,7 @@ import (
 	"encoding/binary"
 	"flag"
 	"log"
+	mrand "math/rand"
 	"net"
 	"sort"
 	"strconv"
@@ -45,6 +46,7 @@ const (
 	probeID   = 0xFFFE // client -> server: "are you there?"
 	probeAck  = 0xFFFF // server -> client: "yes"
 	probePort = 7      // dport of a probe packet
+	idMin     = 1024   // smallest session id a client picks
 )
 
 func putHdr(b []byte, sport, dport uint16) {
@@ -141,7 +143,10 @@ func runClient(protos []int) {
 	var mu sync.Mutex
 	byAddr := map[string]uint16{}
 	byID := map[uint16]*net.UDPAddr{}
-	next := uint16(40000)
+	// Random first session id: the server keys sessions by client IP + id, and several
+	// clients behind one NAT (two PCs, a re-launched client while the server still holds
+	// the old session) must not share an id, or their replies get mixed up.
+	next := uint16(idMin + mrand.Intn(probeID-idMin))
 	dst := &net.IPAddr{IP: srv}
 
 	// Per-path keepalive: keeps NAT state warm and tells which paths are alive.
@@ -220,7 +225,7 @@ func runClient(protos []int) {
 			id = next
 			next++
 			if next >= probeID {
-				next = 40000
+				next = idMin
 			}
 			if old := byID[id]; old != nil {
 				delete(byAddr, old.String())
